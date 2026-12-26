@@ -1,0 +1,317 @@
+#include <jni.h>
+#include <GLES3/gl3.h>
+#include <android/log.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace {
+constexpr int W = 128, H = 32, CS = 16, CN = W / CS;
+enum Block : uint8_t { AIR, GRASS, DIRT, BEDROCK, WOOD, LEAVES };
+struct V3 { float x, y, z; };
+const V3 SUN = {0.45f, 0.80f, 0.40f};
+uint8_t world[W][H][W];
+bool generated = false, onGround = false;
+V3 eye = {64.5f, 24.f, 64.5f};
+float yaw = 0.7f, pitch = -0.3f, velY = 0, aspect = 1.6f;
+int screenW = 1, screenH = 1;
+GLuint prog, skyProg, tex;
+struct Chunk { GLuint vao = 0, vbo = 0; int count = 0; } chunks[CN][CN];
+std::chrono::steady_clock::time_point last;
+
+float hashf(int x, int y, int s) {
+    uint32_t h = x * 374761393u + y * 668265263u + s * 1442695041u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return ((h ^ (h >> 16)) & 0xffff) / 65535.f;
+}
+// Value noise; wraps every `period` cells, so textures tile seamlessly
+float noise(float x, float y, int period, int s) {
+    int ix = (int)std::floor(x), iy = (int)std::floor(y);
+    float fx = x - ix, fy = y - iy;
+    fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+    auto h = [&](int a, int b) { return hashf(((a % period) + period) % period, ((b % period) + period) % period, s); };
+    float a = h(ix, iy) + (h(ix + 1, iy) - h(ix, iy)) * fx;
+    float b = h(ix, iy + 1) + (h(ix + 1, iy + 1) - h(ix, iy + 1)) * fx;
+    return a + (b - a) * fy;
+}
+bool inside(int x, int y, int z) { return x >= 0 && y >= 0 && z >= 0 && x < W && y < H && z < W; }
+bool solid(int x, int y, int z) { return inside(x, y, z) && world[x][y][z] != AIR; }
+
+void generate() {
+    for (int x = 0; x < W; x++)
+        for (int z = 0; z < W; z++) {
+            float n = noise(x / 24.f, z / 24.f, 1000, 1) * 9 + noise(x / 9.f, z / 9.f, 1000, 2) * 3;
+            int h = 3 + (int)n;
+            for (int y = 0; y <= h; y++) world[x][y][z] = y == 0 ? BEDROCK : (y == h ? GRASS : DIRT);
+        }
+    for (int x = 4; x < W - 4; x += 7)
+        for (int z = 4; z < W - 4; z += 7) {
+            if (hashf(x, z, 9) > 0.22f) continue;
+            int y = H - 1;
+            while (y > 0 && !world[x][y][z]) y--;
+            int top = y + 4;
+            for (int dx = -2; dx <= 2; dx++)
+                for (int dz = -2; dz <= 2; dz++)
+                    for (int dy = -1; dy <= 2; dy++)
+                        if (dx * dx + dz * dz + dy * dy * 2 <= 6) world[x + dx][top + dy][z + dz] = LEAVES;
+            for (int i = y + 1; i <= top; i++) world[x][i][z] = WOOD;
+        }
+    int y = H - 1;
+    while (y > 0 && !world[64][y][64]) y--;
+    eye.y = y + 2.7f;
+}
+
+void makeTextures() {
+    static uint8_t px[6][32][32][4];
+    for (int t = 0; t < 6; t++)
+        for (int y = 0; y < 32; y++)
+            for (int x = 0; x < 32; x++) {
+                float soft = noise(x / 8.f, y / 8.f, 4, t), fine = noise(x / 2.f, y / 2.f, 16, t + 20), grain = hashf(x, y, t + 40);
+                float k = 0.72f + soft * 0.3f + fine * 0.2f + grain * 0.08f;
+                int r = 134, g = 93, b = 61; // dirt
+                if (t == 0 || (t == 1 && y < 6 + (int)(noise(x / 2.f, 0, 16, 7) * 7))) { r = 92; g = 158; b = 56; }
+                else if (t == 3) { r = g = b = 85; k = 0.35f + noise(x / 4.f, y / 4.f, 8, 3) * 1.1f + grain * 0.2f; }
+                else if (t == 4) { r = 112; g = 80; b = 48; k = 0.65f + noise(x / 2.f, y / 16.f, 16, 4) * 0.6f + grain * 0.1f; }
+                else if (t == 5) { r = 56; g = 122; b = 46; k = 0.5f + fine * 0.8f + grain * 0.2f; }
+                if ((t == 1 || t == 2) && hashf(x / 2, y / 2, 11) > 0.93f) k *= 1.22f; // pebbles
+                int c[3] = {r, g, b};
+                for (int i = 0; i < 3; i++) px[t][y][x][i] = (uint8_t)std::min(255.f, c[i] * k);
+                px[t][y][x][3] = 255;
+            }
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
+    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 32, 32, 6, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+}
+
+float sunlight(V3 p) {
+    for (int i = 0; i < 48; i++) {
+        p.x += SUN.x * 0.4f; p.y += SUN.y * 0.4f; p.z += SUN.z * 0.4f;
+        if (p.y >= H) break;
+        if (solid((int)std::floor(p.x), (int)std::floor(p.y), (int)std::floor(p.z))) return 0;
+    }
+    return 1;
+}
+
+// Builds visible faces only, with baked ambient occlusion and sun shadows
+void mesh(int cx, int cz) {
+    std::vector<float> out;
+    for (int x = cx * CS; x < (cx + 1) * CS; x++)
+    for (int y = 0; y < H; y++)
+    for (int z = cz * CS; z < (cz + 1) * CS; z++) {
+        int type = world[x][y][z];
+        if (!type) continue;
+        for (int f = 0; f < 6; f++) {
+            int a = f / 2, u = (a + 1) % 3, v = (a + 2) % 3, s = f % 2 ? 1 : -1;
+            int base[3] = {x, y, z}, n[3] = {x, y, z};
+            n[a] += s;
+            if (n[1] < 0 || solid(n[0], n[1], n[2])) continue;
+            int layer = type == GRASS ? (f == 3 ? 0 : (f == 2 ? 2 : 1)) : type;
+            float facing = std::max(0.f, s * (a == 0 ? SUN.x : a == 1 ? SUN.y : SUN.z));
+            float vert[4][8];
+            int ao[4];
+            for (int i = 0; i < 4; i++) {
+                int cu = (i == 1 || i == 2), cv = i >= 2;
+                int du = cu ? 1 : -1, dv = cv ? 1 : -1;
+                int p1[3] = {n[0], n[1], n[2]}, p2[3] = {n[0], n[1], n[2]}, p3[3] = {n[0], n[1], n[2]};
+                p1[u] += du; p2[v] += dv; p3[u] += du; p3[v] += dv;
+                int s1 = solid(p1[0], p1[1], p1[2]), s2 = solid(p2[0], p2[1], p2[2]), c = solid(p3[0], p3[1], p3[2]);
+                ao[i] = (s1 && s2) ? 0 : 3 - s1 - s2 - c;
+                float l[3], q[3];
+                l[a] = s > 0; l[u] = cu; l[v] = cv;
+                for (int k = 0; k < 3; k++) q[k] = base[k] + l[k];
+                q[a] += s * 0.05f; q[u] -= du * 0.2f; q[v] -= dv * 0.2f;
+                float sh = facing > 0 ? sunlight({q[0], q[1], q[2]}) : 0;
+                float data[8] = {base[0] + l[0], base[1] + l[1], base[2] + l[2],
+                    a == 0 ? l[2] : l[0], a == 1 ? l[2] : 1 - l[1], (float)layer,
+                    sh * facing, 0.35f + ao[i] * 0.217f};
+                std::copy(data, data + 8, vert[i]);
+            }
+            const int A[6] = {0, 1, 2, 0, 2, 3}, B[6] = {1, 2, 3, 1, 3, 0};
+            const int* order = ao[0] + ao[2] >= ao[1] + ao[3] ? A : B;
+            for (int i = 0; i < 6; i++) {
+                int j = order[s > 0 ? i : 5 - i];
+                out.insert(out.end(), vert[j], vert[j] + 8);
+            }
+        }
+    }
+    Chunk& ch = chunks[cx][cz];
+    if (!ch.vao) { glGenVertexArrays(1, &ch.vao); glGenBuffers(1, &ch.vbo); }
+    glBindVertexArray(ch.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, ch.vbo);
+    glBufferData(GL_ARRAY_BUFFER, out.size() * sizeof(float), out.data(), GL_STATIC_DRAW);
+    const int size[3] = {3, 3, 2}, off[3] = {0, 3, 6};
+    for (int i = 0; i < 3; i++) {
+        glEnableVertexAttribArray(i);
+        glVertexAttribPointer(i, size[i], GL_FLOAT, GL_FALSE, 32, (void*)(off[i] * sizeof(float)));
+    }
+    ch.count = (int)out.size() / 8;
+    glBindVertexArray(0);
+}
+
+GLuint program(const char* vs, const char* fs) {
+    GLuint p = glCreateProgram();
+    const char* src[2] = {vs, fs};
+    for (int i = 0; i < 2; i++) {
+        GLuint s = glCreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+        glShaderSource(s, 1, &src[i], nullptr);
+        glCompileShader(s);
+        char log[512] = "";
+        glGetShaderInfoLog(s, 512, nullptr, log);
+        if (log[0]) __android_log_print(ANDROID_LOG_WARN, "Questara", "%s", log);
+        glAttachShader(p, s);
+    }
+    glLinkProgram(p);
+    return p;
+}
+
+const char* VS = R"(#version 300 es
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aTex; layout(location=2) in vec2 aLight;
+uniform mat4 uMvp;
+out vec3 vPos; out vec3 vTex; out vec2 vLight;
+void main(){ vPos=aPos; vTex=aTex; vLight=aLight; gl_Position=uMvp*vec4(aPos,1.0); })";
+
+const char* FS = R"(#version 300 es
+precision mediump float; precision mediump sampler2DArray;
+in highp vec3 vPos; in vec3 vTex; in vec2 vLight;
+uniform sampler2DArray uTex; uniform highp vec3 uEye;
+out vec4 color;
+void main(){
+  vec3 base=texture(uTex,vTex).rgb;
+  base*=0.94+0.1*sin(vPos.x*0.21)*sin(vPos.z*0.17);
+  vec3 light=vec3(0.50,0.62,0.82)*vLight.y*0.85+vec3(1.15,0.98,0.72)*vLight.x*(0.6+0.4*vLight.y);
+  vec3 c=base*light;
+  c=mix(c,c*c*(3.0-2.0*c),0.25);
+  float fog=smoothstep(35.0,95.0,distance(vPos,uEye));
+  color=vec4(mix(c,vec3(0.70,0.82,0.95),fog),1.0);
+})";
+
+const char* SKY_VS = R"(#version 300 es
+uniform vec3 uF, uR, uU;
+out vec3 vDir;
+void main(){
+  vec2 p=vec2((gl_VertexID<<1)&2, gl_VertexID&2)*2.0-1.0;
+  vDir=uF+uR*p.x+uU*p.y;
+  gl_Position=vec4(p,0.0,1.0);
+})";
+
+const char* SKY_FS = R"(#version 300 es
+precision mediump float;
+in vec3 vDir; out vec4 color;
+void main(){
+  vec3 d=normalize(vDir);
+  vec3 c=mix(vec3(0.70,0.82,0.95),vec3(0.25,0.48,0.85),clamp(d.y*1.8,0.0,1.0));
+  float s=max(dot(d,normalize(vec3(0.45,0.80,0.40))),0.0);
+  c+=vec3(1.0,0.85,0.55)*(pow(s,800.0)+pow(s,12.0)*0.2);
+  color=vec4(c,1.0);
+})";
+
+bool collides(V3 p) { // p = eye; body is 0.6 wide, 1.8 tall
+    if (p.x < 0.3f || p.z < 0.3f || p.x > W - 0.3f || p.z > W - 0.3f) return true;
+    for (int x = (int)(p.x - 0.3f); x <= (int)(p.x + 0.3f); x++)
+        for (int y = (int)std::floor(p.y - 1.6f); y <= (int)std::floor(p.y + 0.2f); y++)
+            for (int z = (int)(p.z - 0.3f); z <= (int)(p.z + 0.3f); z++)
+                if (solid(x, y, z)) return true;
+    return false;
+}
+
+void breakBlock(V3 d) {
+    for (float t = 0; t < 6; t += 0.02f) {
+        int x = (int)std::floor(eye.x + d.x * t), y = (int)std::floor(eye.y + d.y * t), z = (int)std::floor(eye.z + d.z * t);
+        if (!solid(x, y, z)) continue;
+        if (world[x][y][z] == BEDROCK) return;
+        world[x][y][z] = AIR;
+        for (int cx = x / CS - 1; cx <= x / CS + 1; cx++)
+            for (int cz = z / CS - 1; cz <= z / CS + 1; cz++)
+                if (cx >= 0 && cz >= 0 && cx < CN && cz < CN) mesh(cx, cz);
+        return;
+    }
+}
+} // namespace
+
+extern "C" JNIEXPORT void JNICALL Java_com_rohan_questara_Native_init(JNIEnv*, jobject) {
+    if (!generated) { generate(); generated = true; }
+    prog = program(VS, FS);
+    skyProg = program(SKY_VS, SKY_FS);
+    makeTextures();
+    for (int x = 0; x < CN; x++)
+        for (int z = 0; z < CN; z++) { chunks[x][z] = Chunk(); mesh(x, z); }
+    last = std::chrono::steady_clock::now();
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_rohan_questara_Native_resize(JNIEnv*, jobject, jint w, jint h) {
+    screenW = w; screenH = h; aspect = (float)w / h;
+    glViewport(0, 0, w, h);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_rohan_questara_Native_frame(
+        JNIEnv*, jobject, jfloat mx, jfloat my, jfloat lx, jfloat ly, jboolean jump, jboolean hit) {
+    auto now = std::chrono::steady_clock::now();
+    float dt = std::min(0.05f, std::chrono::duration<float>(now - last).count());
+    last = now;
+
+    yaw += lx * 0.005f;
+    pitch = std::max(-1.5f, std::min(1.5f, pitch - ly * 0.005f));
+    float sy = std::sin(yaw), cy = std::cos(yaw), sp = std::sin(pitch), cp = std::cos(pitch);
+    V3 f = {cp * sy, sp, -cp * cy}, r = {cy, 0, sy}, u = {-sy * sp, cp, cy * sp};
+
+    V3 p = eye;
+    p.x += (r.x * mx - sy * my) * 4.5f * dt;
+    if (!collides(p)) eye.x = p.x;
+    p = eye;
+    p.z += (r.z * mx + cy * my) * 4.5f * dt;
+    if (!collides(p)) eye.z = p.z;
+    if (jump && onGround) velY = 7.5f;
+    velY -= 22.f * dt;
+    p = eye;
+    p.y += velY * dt;
+    onGround = false;
+    if (!collides(p)) eye.y = p.y;
+    else { onGround = velY < 0; velY = 0; }
+    if (hit) breakBlock(f);
+
+    const float fy = 1.428f, fx = fy / aspect, zn = 0.1f, zf = 200.f;
+    const float A = (zf + zn) / (zf - zn), B = -2 * zf * zn / (zf - zn);
+    auto dot = [](V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
+    float m[16] = {
+        fx * r.x, fy * u.x, A * f.x, f.x,
+        fx * r.y, fy * u.y, A * f.y, f.y,
+        fx * r.z, fy * u.z, A * f.z, f.z,
+        -fx * dot(r, eye), -fy * dot(u, eye), -A * dot(f, eye) + B, -dot(f, eye)};
+
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glBindVertexArray(0);
+    glUseProgram(skyProg);
+    glUniform3f(glGetUniformLocation(skyProg, "uF"), f.x, f.y, f.z);
+    glUniform3f(glGetUniformLocation(skyProg, "uR"), r.x / fx, 0, r.z / fx);
+    glUniform3f(glGetUniformLocation(skyProg, "uU"), u.x / fy, u.y / fy, u.z / fy);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_CULL_FACE);
+    glUseProgram(prog);
+    glUniformMatrix4fv(glGetUniformLocation(prog, "uMvp"), 1, GL_FALSE, m);
+    glUniform3f(glGetUniformLocation(prog, "uEye"), eye.x, eye.y, eye.z);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
+    for (int x = 0; x < CN; x++)
+        for (int z = 0; z < CN; z++) {
+            V3 c = {(x + 0.5f) * CS - eye.x, H * 0.25f - eye.y, (z + 0.5f) * CS - eye.z};
+            if (dot(f, c) < -20 || c.x * c.x + c.z * c.z > 110 * 110) continue; // behind or lost in fog
+            glBindVertexArray(chunks[x][z].vao);
+            glDrawArrays(GL_TRIANGLES, 0, chunks[x][z].count);
+        }
+
+    // Crosshair
+    glEnable(GL_SCISSOR_TEST);
+    glClearColor(1, 1, 1, 1);
+    int hx = screenW / 2, hy = screenH / 2;
+    glScissor(hx - 16, hy - 2, 32, 4); glClear(GL_COLOR_BUFFER_BIT);
+    glScissor(hx - 2, hy - 16, 4, 32); glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+}
