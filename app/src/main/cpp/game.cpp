@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -16,7 +17,10 @@ enum Block : uint8_t { AIR, GRASS, DIRT, BEDROCK, WOOD, LEAVES, CUSTOM = 16 };
 struct V3 { float x, y, z; };
 const V3 SUN = {0.45f, 0.80f, 0.40f};
 uint8_t world[W][H][W];
-bool generated = false, onGround = false;
+bool fresh = true, onGround = false;
+int seed = 1;
+float hungerT = 0, regenT = 0;
+std::string savePath;
 V3 eye = {64.5f, 24.f, 64.5f};
 float yaw = 0.7f, pitch = -0.3f, velY = 0, aspect = 1.6f;
 int screenW = 1, screenH = 1;
@@ -59,7 +63,7 @@ bool opaque(int x, int y, int z) {
 void generate() {
     for (int x = 0; x < W; x++)
         for (int z = 0; z < W; z++) {
-            float n = noise(x / 24.f, z / 24.f, 1000, 1) * 9 + noise(x / 9.f, z / 9.f, 1000, 2) * 3;
+            float n = noise(x / 24.f, z / 24.f, 1000, seed) * 9 + noise(x / 9.f, z / 9.f, 1000, seed + 1) * 3;
             int h = 3 + (int)n;
             for (int y = 0; y <= h; y++) world[x][y][z] = y == 0 ? BEDROCK : (y == h ? GRASS : DIRT);
         }
@@ -142,7 +146,7 @@ void mesh(int cx, int cz) {
                 l[a] = s > 0; l[u] = cu; l[v] = cv;
                 for (int k = 0; k < 3; k++) q[k] = base[k] + l[k];
                 q[a] += s * 0.05f; q[u] -= du * 0.2f; q[v] -= dv * 0.2f;
-                float sh = facing > 0 ? sunlight({q[0], q[1], q[2]}) : 0;
+                float sh = facing > 0 ? (sunlight({q[0], q[1], q[2]}) + sunlight({q[0] + .35f, q[1], q[2]}) + sunlight({q[0], q[1], q[2] + .35f})) / 3 : 0;
                 float data[8] = {base[0] + l[0], base[1] + l[1], base[2] + l[2],
                     a == 0 ? l[2] : l[0], a == 1 ? l[2] : 1 - l[1], (float)layer,
                     sh * facing, 0.35f + ao[i] * 0.217f};
@@ -188,9 +192,11 @@ GLuint program(const char* vs, const char* fs) {
 
 const char* VS = R"(#version 300 es
 layout(location=0) in vec3 aPos; layout(location=1) in vec3 aTex; layout(location=2) in vec2 aLight;
-uniform mat4 uMvp;
+uniform mat4 uMvp; uniform float uTime;
 out vec3 vPos; out vec3 vTex; out vec2 vLight;
-void main(){ vPos=aPos; vTex=aTex; vLight=aLight; gl_Position=uMvp*vec4(aPos,1.0); })";
+void main(){ vPos=aPos; vTex=aTex; vLight=aLight; vec3 q=aPos;
+  if(aTex.z==5.0) q.xz+=0.05*sin(uTime*1.7+aPos.x+aPos.y+aPos.z);
+  gl_Position=uMvp*vec4(q,1.0); })";
 
 const char* FS = R"(#version 300 es
 precision mediump float; precision mediump sampler2DArray;
@@ -200,9 +206,10 @@ out vec4 color;
 void main(){
   vec3 base=texture(uTex,vTex).rgb;
   base*=0.94+0.1*sin(vPos.x*0.21)*sin(vPos.z*0.17);
-  vec3 light=vec3(0.50,0.62,0.82)*vLight.y*0.85+vec3(1.15,0.98,0.72)*vLight.x*(0.6+0.4*vLight.y);
+  vec3 light=vec3(0.60,0.70,0.90)*(0.45+0.55*vLight.y)+vec3(0.78,0.62,0.34)*vLight.x;
   vec3 c=base*light;
-  c=mix(c,c*c*(3.0-2.0*c),0.25);
+  c=c/(1.0+c*0.12)*1.1;
+  c=mix(vec3(dot(c,vec3(0.3,0.6,0.1))),c,1.18);
   float fog=smoothstep(35.0,95.0,distance(vPos,uEye));
   color=vec4(mix(c,vec3(0.70,0.82,0.95),fog),1.0);
 })";
@@ -217,13 +224,23 @@ void main(){
 })";
 
 const char* SKY_FS = R"(#version 300 es
-precision mediump float;
+precision highp float;
 in vec3 vDir; out vec4 color;
+uniform float uTime; uniform vec3 uEye;
+float h(vec2 p){ return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453); }
+float vn(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+  return mix(mix(h(i),h(i+vec2(1,0)),f.x), mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x), f.y); }
 void main(){
   vec3 d=normalize(vDir);
   vec3 c=mix(vec3(0.70,0.82,0.95),vec3(0.25,0.48,0.85),clamp(d.y*1.8,0.0,1.0));
   float s=max(dot(d,normalize(vec3(0.45,0.80,0.40))),0.0);
   c+=vec3(1.0,0.85,0.55)*(pow(s,800.0)+pow(s,12.0)*0.2);
+  if(d.y>0.02){
+    vec2 q=d.xz/d.y*1.5+uEye.xz*0.01+vec2(uTime*0.015,0.0);
+    float n=0.0, a=0.5;
+    for(int i=0;i<4;i++){ n+=a*vn(q); q*=2.1; a*=0.5; }
+    c=mix(c,vec3(1.0,0.98,0.95),smoothstep(0.45,0.72,n)*smoothstep(0.02,0.25,d.y));
+  }
   color=vec4(c,1.0);
 })";
 
@@ -245,10 +262,13 @@ void changed(int x, int z) {
 }
 
 void breakBlock(V3 d) {
+    if (attack(d)) return;
     for (float t = 0; t < 6; t += 0.02f) {
         int x = (int)std::floor(eye.x + d.x * t), y = (int)std::floor(eye.y + d.y * t), z = (int)std::floor(eye.z + d.z * t);
         if (!inside(x, y, z) || world[x][y][z] == AIR) continue;
         if (world[x][y][z] == BEDROCK) return;
+        int v = world[x][y][z], a = v >= CUSTOM ? v - CUSTOM : find(v == WOOD ? "log" : v == LEAVES ? "leaves" : "dirt");
+        if (a >= 0) inv[a]++;
         world[x][y][z] = AIR;
         placed.erase(std::remove_if(placed.begin(), placed.end(),
             [&](const Placed& p) { return p.x == x && p.y == y && p.z == z; }), placed.end());
@@ -261,6 +281,8 @@ void breakBlock(V3 d) {
 void placeBlock(V3 d) {
     if (held < 0 || assets[holdable[held]].kind != KIND_BLOCK) return;
     int id = holdable[held], px = -1, py = 0, pz = 0;
+    if (inv[id] <= 0) return;
+    if (assets[id].name == "berry_bush" && food < 20) { inv[id]--; food = std::min(20, food + 4); return; }
     for (float t = 0; t < 6; t += 0.02f) {
         int x = (int)std::floor(eye.x + d.x * t), y = (int)std::floor(eye.y + d.y * t), z = (int)std::floor(eye.z + d.z * t);
         if (!inside(x, y, z)) continue;
@@ -269,6 +291,7 @@ void placeBlock(V3 d) {
         world[px][py][pz] = (uint8_t)(CUSTOM + id);
         if (collides(eye)) { world[px][py][pz] = AIR; return; } // never inside the player
         placed.push_back({px, py, pz, id});
+        inv[id]--;
         changed(px, pz);
         return;
     }
@@ -281,15 +304,12 @@ V3 lookDir() {
 } // namespace
 
 extern "C" JNIEXPORT void JNICALL Java_com_rohan_questara_Native_init(JNIEnv*, jobject) {
-    if (!generated) { generate(); generated = true; }
     prog = program(VS, FS);
     skyProg = program(SKY_VS, SKY_FS);
     assetProg = program(AVS, AFS);
     assets.clear(); // the activity loads them again for the new GL context
     holdable.clear();
     makeTextures();
-    for (int x = 0; x < CN; x++)
-        for (int z = 0; z < CN; z++) { chunks[x][z] = Chunk(); mesh(x, z); }
     last = std::chrono::steady_clock::now();
 }
 
@@ -321,11 +341,14 @@ extern "C" JNIEXPORT void JNICALL Java_com_rohan_questara_Native_frame(
     p.y += velY * dt;
     onGround = false;
     if (!collides(p)) eye.y = p.y;
-    else { onGround = velY < 0; velY = 0; }
+    else { if (velY < -12) hp -= (int)(-velY - 11); onGround = velY < 0; velY = 0; }
     gameTime += dt;
     swingTime += dt;
     if (hit) { swingTime = 0; breakBlock(f); }
     updateMobs(dt);
+    if ((hungerT += dt) > 12) { hungerT = 0; if (food > 0) food--; else hp--; }
+    if ((regenT += dt) > 4) { regenT = 0; if (food > 6 && hp < 20) hp++; }
+    if (hp <= 0) { eye = {64.5f, surface(64, 64) + 1.7f, 64.5f}; hp = food = 20; velY = 0; memset(inv, 0, sizeof inv); }
 
     const float fy = 1.428f, fx = fy / aspect, zn = 0.1f, zf = 200.f;
     const float A = (zf + zn) / (zf - zn), B = -2 * zf * zn / (zf - zn);
@@ -383,6 +406,21 @@ extern "C" JNIEXPORT void JNICALL Java_com_rohan_questara_Native_addAsset(JNIEnv
 // Call once after all assets are added
 extern "C" JNIEXPORT void JNICALL Java_com_rohan_questara_Native_assetsReady(JNIEnv*, jobject) {
     if (held >= (int)holdable.size()) held = holdable.empty() ? -1 : 0;
+    if (fresh) {
+        const char* plants[] = {"tall_grass", "tall_grass", "tall_grass", "flower", "sunbell", "berry_bush"};
+        for (int i = 0; i < 900; i++) {
+            int x = 1 + (int)(hashf(i, 7, seed) * 125), z = 1 + (int)(hashf(i, 8, seed) * 125), a = find(plants[i % 6]), y = surface(x, z);
+            if (a >= 0 && y < H && world[x][y - 1][z] == GRASS && world[x][y][z] == AIR) world[x][y][z] = CUSTOM + a;
+        }
+        fresh = false;
+    }
+    placed.clear();
+    for (int x = 0; x < W; x++) for (int y = 0; y < H; y++) for (int z = 0; z < W; z++) {
+        if (world[x][y][z] < CUSTOM) continue;
+        if (world[x][y][z] - CUSTOM < (int)assets.size()) placed.push_back({x, y, z, world[x][y][z] - CUSTOM});
+        else world[x][y][z] = AIR;
+    }
+    for (int x = 0; x < CN; x++) for (int z = 0; z < CN; z++) { chunks[x][z] = Chunk(); mesh(x, z); }
     if (mobs.empty()) spawnMobs();
     placedDirty = true;
 }
@@ -390,11 +428,38 @@ extern "C" JNIEXPORT void JNICALL Java_com_rohan_questara_Native_assetsReady(JNI
 // Takes the next block or weapon in hand and returns its name
 extern "C" JNIEXPORT jstring JNICALL Java_com_rohan_questara_Native_nextItem(JNIEnv* env, jobject) {
     if (holdable.empty()) return env->NewStringUTF("ITEM");
-    held = (held + 1) % (int)holdable.size();
+    int left = holdable.size();
+    do held = (held + 1) % (int)holdable.size();
+    while (--left && assets[holdable[held]].kind == KIND_BLOCK && !inv[holdable[held]]);
     return env->NewStringUTF(assets[holdable[held]].name.c_str());
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_rohan_questara_Native_place(JNIEnv*, jobject) {
     swingTime = 0;
     placeBlock(lookDir());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_rohan_questara_Native_save(JNIEnv*, jobject) {
+    if (fresh) return;
+    FILE* f = fopen(savePath.c_str(), "wb");
+    if (!f) return;
+    fwrite(world, 1, sizeof world, f); fwrite(inv, 1, sizeof inv, f);
+    fwrite(&hp, sizeof hp, 1, f); fwrite(&food, sizeof food, 1, f); fwrite(&eye, sizeof eye, 1, f);
+    fclose(f);
+}
+extern "C" JNIEXPORT void JNICALL Java_com_rohan_questara_Native_open(JNIEnv* env, jobject, jstring path, jint s) {
+    const char* c = env->GetStringUTFChars(path, nullptr); savePath = c; env->ReleaseStringUTFChars(path, c);
+    seed = s; hp = food = 20; velY = 0; held = -1; eye = {64.5f, 24.f, 64.5f};
+    mobs.clear(); placed.clear(); memset(world, 0, sizeof world); memset(inv, 0, sizeof inv);
+    FILE* f = fopen(savePath.c_str(), "rb");
+    fresh = !(f && fread(world, 1, sizeof world, f) == sizeof world && fread(inv, 1, sizeof inv, f) == sizeof inv
+        && fread(&hp, sizeof hp, 1, f) == 1 && fread(&food, sizeof food, 1, f) == 1 && fread(&eye, sizeof eye, 1, f) == 1);
+    if (f) fclose(f);
+    if (fresh) { memset(world, 0, sizeof world); memset(inv, 0, sizeof inv); hp = food = 20; eye = {64.5f, 24.f, 64.5f}; generate(); }
+}
+extern "C" JNIEXPORT jint JNICALL Java_com_rohan_questara_Native_stat(JNIEnv*, jobject, jint i) {
+    return i == 0 ? hp : i == 1 ? food : held < 0 || assets[holdable[held]].kind != KIND_BLOCK ? -1 : inv[holdable[held]];
+}
+extern "C" JNIEXPORT jstring JNICALL Java_com_rohan_questara_Native_item(JNIEnv* env, jobject) {
+    return env->NewStringUTF(held < 0 ? "" : assets[holdable[held]].name.c_str());
 }

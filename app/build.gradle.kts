@@ -15,8 +15,8 @@ android {
         applicationId = "com.rohan.questara"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.6.0"
         externalNativeBuild { cmake { cppFlags += "-O3" } }
     }
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
